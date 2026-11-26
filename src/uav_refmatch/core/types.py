@@ -59,6 +59,19 @@ class VerifiedPair:
 
 
 @dataclass
+class Detection:
+    candidate_index: int
+    bbox_xyxy: BBox
+    matched_memory_id: str
+    dino_cosine: float
+    geometry: GeometryEvidence
+    instance_id: int | None = None
+    method: str = "efficientloftr"
+    memory_confirmation: GeometryEvidence | None = None
+    memory_confirmation_attempted: bool = False
+
+
+@dataclass
 class Prediction:
     frame_index: int
     source_frame_index: int
@@ -79,6 +92,11 @@ class Prediction:
     retrieval_candidates: list[dict] = field(default_factory=list)
     proposals: list[dict] = field(default_factory=list)
     proposal_diagnostics: dict = field(default_factory=dict)
+    detections: list[Detection] = field(default_factory=list)
+    instance_id: int | None = None
+    matched_candidate_index: int | None = None
+    memory_confirmation: GeometryEvidence | None = None
+    memory_confirmation_attempted: bool = False
     anchor_geometry: GeometryEvidence | None = None
     tracking: dict = field(default_factory=dict)
 

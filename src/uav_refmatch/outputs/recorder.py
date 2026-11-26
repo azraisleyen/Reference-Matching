@@ -79,32 +79,46 @@ class Recorder:
     def prediction(self, prediction):
         data = asdict(prediction)
         self.jsonline("predictions.jsonl", data)
-        row = {
-            k: v
-            for k, v in data.items()
-            if k
-            not in (
-                "bbox_xyxy",
-                "geometry",
-                "verified_pairs",
-                "retrieval_candidates",
-                "proposals",
-                "proposal_diagnostics",
-                "tracking",
-            )
-        }
-        row.update(
-            dict(zip(("x_min", "y_min", "x_max", "y_max"), prediction.bbox_xyxy or [None] * 4))
-        )
+        from .schema import detections_of
         from ..core.types import GeometryEvidence
 
-        geometry = (
-            asdict(prediction.geometry)
-            if prediction.geometry
-            else dict.fromkeys(asdict(GeometryEvidence()), None)
-        )
-        row.update({f"geometry_{key}": value for key, value in geometry.items()})
-        self.csv("detections.csv", row)
+        objects = detections_of(data)
+        for number, detection in enumerate(objects or [None]):
+            # One row per accepted object; a single empty row for a negative/error frame.
+            row = {
+                k: v
+                for k, v in data.items()
+                if k
+                not in (
+                    "detections",
+                    "bbox_xyxy",
+                    "geometry",
+                    "verified_pairs",
+                    "retrieval_candidates",
+                    "proposals",
+                    "proposal_diagnostics",
+                    "tracking",
+                    "anchor_geometry",
+                    "memory_confirmation",
+                )
+            }
+            row.update(detection_index=number if detection else None, detection_count=len(objects))
+            item = detection or data
+            row.update(
+                instance_id=item.get("instance_id"),
+                matched_candidate_index=item.get(
+                    "candidate_index", data.get("matched_candidate_index")
+                ),
+                matched_memory_id=item.get("matched_memory_id"),
+                dino_cosine=item.get("dino_cosine"),
+                memory_confirmation_attempted=item.get("memory_confirmation_attempted", False),
+            )
+            row.update(
+                dict(zip(("x_min", "y_min", "x_max", "y_max"), item.get("bbox_xyxy") or [None] * 4))
+            )
+            geometry = item.get("geometry") or dict.fromkeys(asdict(GeometryEvidence()), None)
+            row.update({f"geometry_{key}": value for key, value in geometry.items()})
+            self.csv("detections.csv", row)
         self.manifest["processed_frames"] += 1
 
     def events(self, events):

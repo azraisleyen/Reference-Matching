@@ -1,6 +1,6 @@
 # UAV Reference Object Matching
 
-Bir referans fotoğrafındaki **belirli fiziksel nesneyi** UAV videosunda arayan Python uygulaması. Her örneklenen kare için `FOUND`, `NOT_FOUND` veya `ERROR` üretir. Komut satırı ve Gradio arayüzü aynı işlem hattını kullanır.
+Her çalıştırmada **tek referans fotoğrafıyla** UAV videosunda eşleşen nesneleri arayan Python uygulaması. Aynı karede birden fazla nesne bağımsız doğrulanıp raporlanabilir. Kare için en az bir kabul varsa `FOUND`, yoksa `NOT_FOUND`; çalışma hatasında `ERROR` üretilir. Komut satırı ve Gradio arayüzü aynı işlem hattını kullanır. Görsel eşleşme, benzer nesnelerin fiziksel kimliğini kesin olarak ayırt etme garantisi değildir.
 
 ## İşlem hattı
 
@@ -143,6 +143,35 @@ uav-refmatch render --run "runs/CALISMA_KLASORU" --video "/yeni/yol/video.mp4"
 
 Proje klasörünü açın, Python yorumlayıcısı olarak `.venv` ortamını seçin ve bütünleşik terminalde yukarıdaki komutları çalıştırın. Terminalin çalışma dizini repo kökü olmalıdır.
 
+## Tek referansla çoklu tespit
+
+Günlük yapılandırmada `detections.multiple: true` seçilidir. Yeni bir referans listesi
+gerekmez: aynı sorguyla eşleşen farklı kutular bağımsız doğrulanır. İlk başarılı
+aday diğer adayların kontrolünü durdurmaz. Aynı adayın farklı bellek kayıtlarıyla
+eşleşmesi tek nesne olarak sayılır; örtüşen tekrar kutuları `detections.nms_iou`
+eşiğiyle birleştirilir. Eşik bir kimlik veya doğruluk olasılığı değildir.
+
+- Önce farklı adaylara doğrulama hakkı verilir, sonra alternatif bellek görünümleri
+  değerlendirilir. `retrieval.max_geometry_pairs` tüm nesnelerin LoFTR, patch,
+  döndürme ve ek bellek kontrollerinin paylaştığı **kare başına** sınırdır.
+- `top_k_candidates`, aday üretim sınırı ve doğrulama bütçesi hâlâ geçerlidir.
+  `proposal_diagnostics.unverified_candidate_indices` hiç doğrulama denenmeyen
+  adayları gösterir; bunlar geometri tarafından reddedilmiş sayılmaz.
+- Çoklu modda her işlenen karede arama ve doğrulama yapılır. `tracking.mode: propagate`
+  verilse bile etkin mod `verify` olur; mevcut takip yeni nesnelerin aranmasını durdurmaz.
+- Her kabul edilen nesnenin konum/görünüş ilişkisi ve bekleyen bellek onayı ayrıdır.
+  `instance_id`, ardışık kabul edilen gözlemleri bağlar; kaybolduktan sonra kalıcı
+  kimlik garantisi vermez. Bir nesnenin onayı başka nesnenin bekleyen kaydını tamamlamaz.
+- Uzun süreli görünüş bankası bu tek sorguya aittir ve paylaşılır. `memory.capacity`
+  bankanın toplam sınırıdır; `memory.max_pending: 1` çoklu modda nesne başına uygulanır.
+  Yeni kayıtlar yine yalnız sonraki karelerde kullanılabilir.
+- `detections.multiple: false` eski tek kutu davranışını seçer. Doğrudan `Config()`
+  kullanan eski kodlarda da bu uyum varsayılanı korunur; CLI/UI günlük YAML'ı okur.
+
+Geometri ve kimlik kabul koşulları her nesne için uygulanır. Çoklu sonuç desteği,
+görünür bütün nesnelerin mutlaka bulunacağı veya geniş/yanlış adayların her zaman
+eleneceği anlamına gelmez.
+
 ## Doğrulama ve bellek ayarları
 
 - `retrieval.max_geometry_pairs`: normal eşleştirme ve döndürmelerin paylaştığı toplam LoFTR çağrı sınırı.
@@ -186,6 +215,34 @@ DINOv3 CLS temsili tüm video karesinden değil, her aday crop'undan çıkarıl�
   hangi yöntemin ne kadar maliyetle kullanıldığını kaydeder. `dense_matching_ms`
   patch özellik çıkarımı, eşleştirme ve patch geometrisinin toplamını içerir.
 
+## Referans belleği ve kabul kanıtı
+
+Bellek, referans sorgusuyla doğrulanmış nesnelerin farklı görünüşlerini saklar. R0 değişmez; `memory.capacity`
+R0 dışındaki kayıtların üst sınırıdır. Bu sayı, nesne sayısı veya kare başına
+model çağrısı sayısı değildir. Günlük ayarlarda `admission_policy: anchor` korunur.
+
+Geliştirme ve kontrollü değerlendirme için iki ayrı seçenek vardır; varsayılan
+olarak kapalıdır ve genel doğruluk artışı kanıtlanmış özellikler değildir:
+
+- `admission_policy: trusted_views`: kabul edilmiş bir geçmiş görünüşün **aynı
+  aday üzerindeki ince LoFTR kanıtını** kullanabilir. `trusted_parent_min_cosine`,
+  mevcut inlier/kalite/ardışıklık koşulları ve `max_lineage_depth` geçerlidir.
+  Ebeveyni veya güvenilir kökeni olmayan bir kayıt bu yolu açamaz.
+- `confirm_patch_admission: true`: R0 ile patch üzerinden doğrulanmış görünüşü
+  hemen bankaya almaz. Bekleyen crop aramaya katılmaz; ardışık gözlemler arasında
+  `confirmation_min_iou`, görünüş benzerliği ve ince geometrik doğrulama gerekir.
+  Ek kontrol yalnız `retrieval.max_geometry_pairs` bütçesinin kalanından yapılır.
+  Bu yol en az iki gözlem gerektirir. Bütçe veya kanıt yoksa kabul edilmez.
+
+Bu seçenekler hedef ile arka planı maske ile ayırmaz. Özellikle geniş aday kutuları
+ve birbirine benzeyen nesneler ayrıca değerlendirilmelidir. Daha fazla kayıt,
+kendiliğinden daha fazla doğru tespit anlamına gelmez.
+
+`memory_events.jsonl` kabul yolu, ebeveyn, köken derinliği ve ret nedenini;
+`summary.json` kazanan referansları ve ek bellek doğrulama çağrılarını içerir.
+`memory_verification_ms` model/geometri maliyetini, `memory_ms` banka güncellemesini
+ayrı ölçer. `total_verification_calls`, tespit ve bellek doğrulama çağrılarını toplar.
+
 ## İsteğe bağlı takip ve kimlik kontrolü
 
 `tracking.enabled: true` ile seçilen kısa süreli takipçi açılır. Takip ilk güvenilir
@@ -193,6 +250,9 @@ tespitten sonra başlar; ilk tespiti veya nesne kimliğini tek başına çözmez
 Depodaki `configs/default.yaml` MIL + `verify` modunu ve patch doğrulamasını açar.
 Programatik `Config()` varsayılanında takip ve patch doğrulaması kapalıdır.
 Yeni veri üzerinde değerlendirmeden genel doğruluk artışı varsayılmamalıdır.
+
+Aşağıdaki `propagate` ve tek takip yaşam döngüsü seçenekleri yalnız tek kutu modunda
+geçerlidir. Çoklu modun etkin `verify` davranışı yukarıda açıklanmıştır.
 
 - `tracking.mode`: `verify` her işlenen kareyi bağımsız doğrular; takip yalnız konum/adayı
   ve zamansal kanıtı destekler. `propagate` aradaki karelerde ayrı `TRACKED` çıktısı üretir,
@@ -242,14 +302,28 @@ Her çalışma benzersiz bir `runs/` alt klasörüne yazılır. Çıktı kökü 
 | `run_manifest.json` | Durum, kaynak hash'leri, model sürümleri, ortam ve Git commit'i |
 | `resolved_config.yaml` | Gerçekte kullanılan tüm ayarlar |
 | `predictions.jsonl` | Kare kararları, adaylar, cosine değerleri ve geometri kanıtları |
-| `detections.csv` | Düzleştirilmiş tespit kayıtları |
+| `detections.csv` | Kabul edilen nesne başına bir satır; tespitsiz kare için bir boş kutu satırı |
 | `memory_events.jsonl` | Bellek kabul, ret, bekleme ve çıkarma olayları |
 | `frame_timings.csv`, `resource_usage.csv` | Aşama süreleri ve kaynak kullanımı |
 | `summary.json`, `summary.html` | Çalıştırma özeti |
 | `run.log` | Tanı kayıtları |
 | `annotated_video.mp4`, `render_manifest.json` | İsteğe bağlı video ve çizim/zamanlama bilgileri |
 
-- **Yeşil:** yalnız `FOUND` olarak kabul edilen nesne kutusu.
+`predictions.jsonl` kare başına tek kayıttır; `detections[]` o karenin tüm kabul
+edilen nesnelerini içerir. Üst düzey `bbox_xyxy`, cosine ve geometri alanları eski
+araçlarla uyum için yalnız birincil sonucu özetler. Çoklu sonuçları okumak için
+`detections[]` kullanılmalıdır. CSV'de `instance_id`, `detection_index` ve
+`detection_count` bulunur. Aynı kareye ait satırlarda kare süresi tekrarlanır;
+toplam maliyet için `frame_timings.csv` kullanılmalıdır.
+
+Özette `counts.FOUND` en az bir tespiti olan **kare** sayısıdır;
+`detected_instances` tüm karelerdeki kabul edilen kutuların toplamıdır (benzersiz
+fiziksel nesne sayısı değildir). `max_detections_per_frame` ve
+`detection_count_distribution` çoklu sonuç dağılımını gösterir. Eski tek kutulu
+kayıtlar okunabilir; eski bir videoyu tekrar çizmek geçmişte kaydedilmemiş ikinci
+tespiti üretmez.
+
+- **Yeşil:** `FOUND` olarak kabul edilen bütün nesne kutuları.
 - **Mavi:** `TRACKED`; bağımsız kimlik doğrulaması yapılmadan takip edilen konum.
 - **Turuncu:** aday kutuları ve kayıtlı cosine değerleri; kabul edilmiş tespit anlamına gelmez.
 - Aynı kutuda yeşil tespit çizgisi turuncu aday çizgisinin üzerine çizilir.

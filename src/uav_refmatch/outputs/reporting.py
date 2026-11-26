@@ -5,16 +5,20 @@ import json
 import statistics
 from pathlib import Path
 from .recorder import write_json
+from .schema import detections_of, memory_call_count
 
 
 def report(run):
     run = Path(run)
     counts = Counter()
+    object_counts = []
     tracking_states = Counter()
     verification_triggers = Counter()
     reasons = Counter()
     candidate_counts = []
     geometry_pairs = 0
+    memory_verification_calls = 0
+    winning_references = Counter()
     geometry_reasons = Counter()
     verification_methods = Counter()
     max_references = 0
@@ -24,6 +28,11 @@ def report(run):
     for line in (run / "predictions.jsonl").open():
         p = json.loads(line)
         counts[p["status"]] += 1
+        memory_verification_calls += memory_call_count(p)
+        objects = detections_of(p)
+        object_counts.append(len(objects))
+        if p["status"] == "FOUND":
+            winning_references.update(d.get("matched_memory_id") for d in objects)
         tracking_states.update([p.get("tracking", {}).get("state", "disabled")])
         trigger = p.get("tracking", {}).get("verification_trigger")
         if trigger:
@@ -67,10 +76,22 @@ def report(run):
     result = dict(
         mode=manifest.get("mode"),
         processed_frames=sum(counts.values()),
+        detected_instances=sum(object_counts),
+        max_detections_per_frame=max(object_counts, default=0),
+        detection_count_distribution=dict(Counter(object_counts)),
         geometry_attempt_reasons=dict(geometry_reasons),
         verification_methods=dict(verification_methods),
         memory_diagnostics=dict(
             accepted=events["ACCEPTED"],
+            temporal_verification_calls=memory_verification_calls,
+            winning_references=dict(winning_references),
+            admission_paths=dict(
+                Counter(
+                    e.get("evidence", {}).get("admission_path", "legacy")
+                    for e in event_rows
+                    if e["event_type"] == "ACCEPTED"
+                )
+            ),
             max_active_references=max_references,
             max_found_cosine=max_found_cosine,
             failed_gates=dict(gates),
@@ -90,6 +111,7 @@ def report(run):
         decision_reasons=dict(reasons),
         candidate_count_distribution=dict(Counter(candidate_counts)),
         geometry_pairs=geometry_pairs,
+        total_verification_calls=geometry_pairs + memory_verification_calls,
         proposal_token_limit_frames=truncated_proposals,
     )
     if durations:

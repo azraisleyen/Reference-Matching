@@ -104,6 +104,15 @@ def build_app(output_root="runs", config=None):
         gr.Markdown(
             "# UAV Reference Matching\nFlorence-2 → DINOv3 → EfficientLoFTR → RANSAC · Akademik baseline"
         )
+        gr.Markdown(
+            "Her çalıştırmada **tek referans fotoğrafı** kullanılır. "
+            + (
+                "Çoklu tespit açık: aynı karede doğrulanan farklı nesneler ayrı kutularla "
+                "gösterilir; her işlenen kare yeniden aranır ve doğrulanır."
+                if base_config.detections.multiple
+                else "Tek kutu modu açık. Çoklu tespit için YAML'da `detections.multiple: true` seçin."
+            )
+        )
         with gr.Tab("Deney"):
             with gr.Row():
                 with gr.Column():

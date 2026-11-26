@@ -7,24 +7,31 @@ from pathlib import Path
 import av
 import cv2
 from .recorder import write_json
+from .schema import detections_of
 
 
 def draw_prediction(image, prediction, overlay=True):
     output = image.copy()
-    if (
-        prediction
-        and prediction["status"] in ("FOUND", "TRACKED")
-        and prediction["bbox_xyxy"] is not None
-    ):
-        x1, y1, x2, y2 = prediction["bbox_xyxy"]
+    if prediction is None:
+        return output
+    objects = detections_of(prediction)
+    if prediction.get("status") == "TRACKED" and prediction.get("bbox_xyxy") is not None:
+        objects = [prediction]
+    for obj in objects:
+        x1, y1, x2, y2 = obj["bbox_xyxy"]
         h, w = output.shape[:2]
         a, b = max(0, min(w - 1, round(x1))), max(0, min(h - 1, round(y1)))
         c, d = max(0, min(w - 1, round(x2))), max(0, min(h - 1, round(y2)))
-        color = (0, 255, 0) if prediction["status"] == "FOUND" else (0, 180, 255)
+        status = prediction["status"]
+        color = (0, 255, 0) if status == "FOUND" else (0, 180, 255)
         cv2.rectangle(output, (a, b), (c, d), color, 2)
         if overlay:
-            text = f"{prediction['status']} {prediction.get('matched_memory_id') or 'flow'} t={prediction['timestamp_sec']:.3f}"
-            cv2.putText(output, text, (a, max(15, b - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            ident = obj.get("instance_id")
+            label = f"{status}" + (f" #{ident}" if ident is not None else "")
+            label += (
+                f" {obj.get('matched_memory_id') or 'flow'} t={prediction['timestamp_sec']:.3f}"
+            )
+            cv2.putText(output, label, (a, max(15, b - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
     return output
 
 

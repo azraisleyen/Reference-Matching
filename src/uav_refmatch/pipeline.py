@@ -1,6 +1,6 @@
 """One causal inference engine for CLI/UI and static/dynamic experiments."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections.abc import Callable, Iterable
 from .config import Config
 from .tracking.controller import TrackController
@@ -15,9 +15,11 @@ from .matching.retrieval import retrieve
 from .matching.orientation import rotate_crop, restore_matches
 from .matching.scheduler import initial_pairs, retry_attempts
 from .matching.dense import DenseVerificationBackend
-from .decision.engine import choose
+from .decision.engine import choose, choose_all
 from .decision.identity import identity_gate, dense_identity_gate, box_iou
-from .core.types import Proposal
+from .core.types import Proposal, Detection
+from .tracking.multiple import InstanceTracks
+from .memory.instances import InstanceMemory
 from .memory.dynamic import DynamicReferenceMemory
 from .memory.policies import select_anchor_geometry
 from .memory.static import StaticReferenceMemory
@@ -85,6 +87,12 @@ class Pipeline:
             DynamicReferenceMemory if self.config.mode == "dynamic" else StaticReferenceMemory
         )
         memory = memory_type(anchor, self.config.memory)
+        multiple = self.config.detections.multiple
+        instances = InstanceTracks(self.config.tracking) if multiple else None
+        if multiple and self.config.mode == "dynamic":
+            memory = InstanceMemory(memory)
+        recorder.manifest["detection_schema_version"] = 2
+        recorder.manifest["multiple_instances"] = multiple
         recorder.events(memory.drain_events())
         dense = (
             DenseVerificationBackend(
@@ -94,7 +102,11 @@ class Pipeline:
             else None
         )
         counts = {"FOUND": 0, "TRACKED": 0, "NOT_FOUND": 0, "ERROR": 0}
-        track = TrackController(self.config.tracking) if self.config.tracking.enabled else None
+        track = (
+            TrackController(self.config.tracking)
+            if self.config.tracking.enabled and not multiple
+            else None
+        )
         try:
             for frame in frames:
                 if cancel():
@@ -116,10 +128,16 @@ class Pipeline:
                 )
                 entry = None
                 anchor_cosine = None
+                memory_updates = []
+                active_ids = set()
+                motion_estimates = []
                 try:
                     propagated = False
                     estimate = None
                     track_embedding = None
+                    if instances:
+                        with profiler.measure("tracking_ms"):
+                            motion_estimates = instances.predict(frame.image, frame.timestamp_sec)
                     if track:
                         with profiler.measure("tracking_ms"):
                             estimate = track.predict(frame.image, frame.timestamp_sec)
@@ -175,6 +193,21 @@ class Pipeline:
                                         "temporal_motion_proposal",
                                     )
                                 )
+                            for motion in motion_estimates:
+                                if len(proposals) >= self.config.proposals.max_proposals:
+                                    break
+                                if not any(
+                                    box_iou(p.bbox_xyxy, motion.bbox)
+                                    >= self.config.tracking.proposal_duplicate_iou
+                                    for p in proposals
+                                ):
+                                    proposals.append(
+                                        Proposal(
+                                            max((p.proposal_id for p in proposals), default=-1) + 1,
+                                            motion.bbox,
+                                            "temporal_motion_proposal",
+                                        )
+                                    )
                             prepared = [
                                 crop(frame.image, p.bbox_xyxy, self.config.proposals.crop_padding)
                                 for p in proposals
@@ -192,8 +225,15 @@ class Pipeline:
                         if crops:
                             with profiler.measure("dinov3_ms"):
                                 embeddings = self.encoder.encode(crops)
+                            if instances:
+                                instances.associate(proposals, embeddings)
                             with profiler.measure("retrieval_ms"):
-                                retrieval = retrieve(embeddings, refs, self.config.retrieval)
+                                retrieval = retrieve(
+                                    embeddings,
+                                    refs,
+                                    self.config.retrieval,
+                                    diversify_candidates=multiple,
+                                )
                                 pairs = retrieval.pairs
                                 prediction.retrieval_candidates = [
                                     asdict(pair) for pair in retrieval.candidate_best_matches
@@ -216,6 +256,15 @@ class Pipeline:
                                     return dense_identity_gate(
                                         item.pair, lookup[item.pair.memory_id], self.config.tracking
                                     )[0]
+                                if instances and self.config.tracking.enabled:
+                                    idx = item.pair.candidate_index
+                                    return instances.identity(
+                                        item.pair,
+                                        proposals[idx],
+                                        embeddings[idx],
+                                        anchor,
+                                        lookup[item.pair.memory_id],
+                                    )[0]
                                 if track is None:
                                     return True
                                 idx = item.pair.candidate_index
@@ -229,9 +278,27 @@ class Pipeline:
                                     lookup[item.pair.memory_id],
                                 )[0]
 
-                            for pair in initial_pairs(
+                            def needs_more():
+                                accepted_indices = {
+                                    v.pair.candidate_index for v in verified if admissible(v)
+                                }
+                                return (
+                                    any(p.candidate_index not in accepted_indices for p in pairs)
+                                    if multiple
+                                    else not accepted_indices
+                                )
+
+                            first_pairs = initial_pairs(
                                 pairs, self.config.retrieval, self.config.geometry
-                            ):
+                            )
+                            if multiple:
+                                limit = max(
+                                    len({p.candidate_index for p in pairs}),
+                                    self.config.retrieval.max_geometry_pairs
+                                    - self.config.geometry.reserved_rotation_calls,
+                                )
+                                first_pairs = pairs[:limit]
+                            for pair in first_pairs:
                                 ref = lookup[pair.memory_id]
                                 with profiler.measure("efficientloftr_ms"):
                                     matches = self.matcher.match(
@@ -244,7 +311,7 @@ class Pipeline:
                                         crops[pair.candidate_index].shape,
                                     )
                                 verified.append(VerifiedPair(pair, evidence))
-                            if dense is not None and not any(admissible(v) for v in verified):
+                            if dense is not None and needs_more():
                                 # R0 evidence helps acquisition; bank views remain available.
                                 dense_pairs = sorted(
                                     (
@@ -258,6 +325,12 @@ class Pipeline:
                                     key=lambda p: (p.memory_id != "R0", -p.cosine),
                                 )
                                 for pair in dense_pairs:
+                                    if multiple and any(
+                                        v.pair.candidate_index == pair.candidate_index
+                                        and admissible(v)
+                                        for v in verified
+                                    ):
+                                        continue
                                     if len(verified) >= self.config.retrieval.max_geometry_pairs:
                                         break
                                     with profiler.measure("dense_matching_ms"):
@@ -268,13 +341,25 @@ class Pipeline:
                                     verified.append(
                                         VerifiedPair(pair, evidence, method="dino_patch")
                                     )
-                                    if admissible(verified[-1]):
+                                    if not needs_more():
                                         break
                             # Original candidate pairs have priority. Retries spend the SAME
                             # total LoFTR-call budget, not an additional per-pair budget.
-                            if not any(admissible(v) for v in verified):
+                            if needs_more():
                                 attempts = retry_attempts(verified, self.config.geometry)
+                                seen_attempts = set()
                                 for pair, degrees in attempts:
+                                    key = (pair.candidate_index, pair.memory_id, degrees)
+                                    if key in seen_attempts or (
+                                        multiple
+                                        and any(
+                                            v.pair.candidate_index == pair.candidate_index
+                                            and admissible(v)
+                                            for v in verified
+                                        )
+                                    ):
+                                        continue
+                                    seen_attempts.add(key)
                                     if len(verified) >= self.config.retrieval.max_geometry_pairs:
                                         break
                                     ref = lookup[pair.memory_id]
@@ -292,7 +377,7 @@ class Pipeline:
                                             matches, ref.crop_image.shape, original.shape
                                         )
                                     verified.append(VerifiedPair(pair, evidence, degrees))
-                                    if admissible(verified[-1]):
+                                    if not needs_more():
                                         break
                         with profiler.measure("decision_ms"):
                             eligible = [
@@ -330,6 +415,60 @@ class Pipeline:
                                     if accepted:
                                         eligible.append(item)
                                 prediction.tracking["identity_checks"] = identity_evidence
+                            if instances:
+                                eligible = [v for v in verified if admissible(v)]
+                                identity_evidence = []
+                                for item in verified:
+                                    if not item.geometry.accepted:
+                                        continue
+                                    idx = item.pair.candidate_index
+                                    if item.method == "dino_patch":
+                                        _, evidence = dense_identity_gate(
+                                            item.pair,
+                                            lookup[item.pair.memory_id],
+                                            self.config.tracking,
+                                        )
+                                    elif self.config.tracking.enabled:
+                                        _, evidence = instances.identity(
+                                            item.pair,
+                                            proposals[idx],
+                                            embeddings[idx],
+                                            anchor,
+                                            lookup[item.pair.memory_id],
+                                        )
+                                    else:
+                                        evidence = dict(
+                                            candidate_index=idx, support="geometry_only"
+                                        )
+                                    identity_evidence.append(
+                                        dict(
+                                            **evidence,
+                                            method=item.method,
+                                            associated_instance_id=instances.assignments.get(idx),
+                                        )
+                                    )
+                                prediction.tracking["identity_checks"] = identity_evidence
+                            winners = (
+                                choose_all(
+                                    eligible,
+                                    proposals,
+                                    self.config.retrieval.detect_min_cosine,
+                                    self.config.detections.nms_iou,
+                                )
+                                if multiple
+                                else []
+                            )
+                            prediction.detections = [
+                                Detection(
+                                    v.pair.candidate_index,
+                                    proposals[v.pair.candidate_index].bbox_xyxy,
+                                    v.pair.memory_id,
+                                    v.pair.cosine,
+                                    v.geometry,
+                                    method=v.method,
+                                )
+                                for v in winners
+                            ]
                             winner = choose(
                                 eligible, proposals, self.config.retrieval.detect_min_cosine
                             )
@@ -343,7 +482,7 @@ class Pipeline:
                                     "geometry_passed_below_visual_threshold"
                                 )
                             if (
-                                track
+                                (track or instances)
                                 and not eligible
                                 and any(v.geometry.accepted for v in verified)
                             ):
@@ -351,6 +490,7 @@ class Pipeline:
                             if winner:
                                 pair = winner.pair
                                 index = pair.candidate_index
+                                prediction.matched_candidate_index = index
                                 prediction.status = "FOUND"
                                 prediction.bbox_xyxy = proposals[index].bbox_xyxy
                                 prediction.matched_memory_id = pair.memory_id
@@ -375,6 +515,80 @@ class Pipeline:
                                         pair.memory_id,
                                         created_at_frame=frame.frame_index,
                                     )
+                    if instances:
+                        with profiler.measure("tracking_ms"):
+                            active_ids = instances.confirm(
+                                prediction.detections,
+                                frame.image,
+                                embeddings if prediction.detections else None,
+                                frame.timestamp_sec,
+                            )
+                        if prediction.detections:
+                            prediction.instance_id = prediction.detections[0].instance_id
+                        attempted = {
+                            v["pair"]["candidate_index"] for v in prediction.verified_pairs
+                        }
+                        prediction.proposal_diagnostics["unverified_candidate_indices"] = [
+                            v["candidate_index"]
+                            for v in prediction.retrieval_candidates
+                            if v["candidate_index"] not in attempted
+                        ]
+                        prediction.tracking.update(
+                            effective_mode="verify",
+                            state=("TRACKING" if active_ids else "SEARCHING")
+                            if self.config.tracking.enabled
+                            else "disabled",
+                            active_instance_ids=sorted(active_ids),
+                            verification_trigger="multi_instance_search",
+                        )
+                        if self.config.mode == "dynamic":
+                            memory.prune(active_ids)
+                            for detection in prediction.detections:
+                                idx = detection.candidate_index
+                                observation = replace(
+                                    prediction,
+                                    detections=[],
+                                    instance_id=detection.instance_id,
+                                    matched_candidate_index=idx,
+                                    bbox_xyxy=detection.bbox_xyxy,
+                                    matched_memory_id=detection.matched_memory_id,
+                                    dino_cosine=detection.dino_cosine,
+                                    geometry=detection.geometry,
+                                    anchor_geometry=select_anchor_geometry(
+                                        verified, idx, self.config.memory
+                                    ),
+                                )
+                                view = ReferenceEntry(
+                                    "",
+                                    "dynamic",
+                                    frame.source_frame_index,
+                                    frame.timestamp_sec,
+                                    detection.bbox_xyxy,
+                                    crops[idx],
+                                    embeddings[idx],
+                                    detection.matched_memory_id,
+                                    created_at_frame=frame.frame_index,
+                                )
+                                cosine = float(np.clip(embeddings[idx] @ anchor.embedding, -1, 1))
+                                pending = memory.confirmation_reference(observation, view, cosine)
+                                used = len(prediction.verified_pairs) + sum(
+                                    d.memory_confirmation_attempted for d in prediction.detections
+                                )
+                                if (
+                                    pending is not None
+                                    and used < self.config.retrieval.max_geometry_pairs
+                                ):
+                                    with profiler.measure("memory_verification_ms"):
+                                        matches = self.matcher.match(
+                                            pending.crop_image, view.crop_image
+                                        )
+                                        observation.memory_confirmation = self.verifier.verify(
+                                            matches, pending.crop_image.shape, view.crop_image.shape
+                                        )
+                                    observation.memory_confirmation_attempted = True
+                                    detection.memory_confirmation = observation.memory_confirmation
+                                    detection.memory_confirmation_attempted = True
+                                memory_updates.append((observation, view, cosine))
                     if track:
                         if prediction.status == "FOUND":
                             track.confirm(
@@ -414,9 +628,30 @@ class Pipeline:
                             ),
                             diagnostics=estimate.diagnostics if estimate else {},
                         )
+                    if (
+                        not multiple
+                        and self.config.mode == "dynamic"
+                        and prediction.status == "FOUND"
+                    ):
+                        pending = memory.confirmation_reference(prediction, entry, anchor_cosine)
+                        if (
+                            pending is not None
+                            and len(prediction.verified_pairs)
+                            < self.config.retrieval.max_geometry_pairs
+                        ):
+                            with profiler.measure("memory_verification_ms"):
+                                matches = self.matcher.match(pending.crop_image, entry.crop_image)
+                                prediction.memory_confirmation = self.verifier.verify(
+                                    matches, pending.crop_image.shape, entry.crop_image.shape
+                                )
+                            prediction.memory_confirmation_attempted = True
                 except Exception as exc:
                     prediction.status = "ERROR"
                     prediction.bbox_xyxy = None
+                    prediction.detections = []
+                    memory_updates = []
+                    if instances:
+                        instances.confirm([], frame.image, None, frame.timestamp_sec)
                     prediction.decision_reason = safe_error(exc)
                     recorder.log(
                         "frame_error", frame_index=frame.frame_index, error=safe_error(exc)
@@ -426,7 +661,12 @@ class Pipeline:
                 recorder.prediction(prediction)
                 with profiler.measure("memory_ms"):
                     if self.config.mode == "dynamic":
-                        memory.update(prediction, entry, anchor_cosine)
+                        if multiple:
+                            for observation, view, cosine in memory_updates:
+                                memory.update(observation, view, cosine)
+                            memory.prune(active_ids if prediction.status != "ERROR" else set())
+                        else:
+                            memory.update(prediction, entry, anchor_cosine)
                 recorder.events(memory.drain_events())
                 profiler.values["total_frame_ms"] = (
                     perf_counter() - start
@@ -439,7 +679,11 @@ class Pipeline:
                     dict(
                         frame_index=frame.frame_index,
                         **profiler.resources(memory),
-                        tracking_array_bytes=track.array_bytes() if track else 0,
+                        tracking_array_bytes=instances.array_bytes()
+                        if instances
+                        else track.array_bytes()
+                        if track
+                        else 0,
                     ),
                 )
                 counts[prediction.status] += 1
@@ -453,6 +697,9 @@ class Pipeline:
                         device=self.device,
                         stage_timings_ms=profiler.values.copy(),
                         candidate_count=prediction.candidate_count,
+                        detection_count=len(prediction.detections)
+                        if multiple
+                        else int(prediction.status == "FOUND"),
                     )
                 )
                 if prediction.status == "ERROR":

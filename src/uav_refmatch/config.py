@@ -91,6 +91,12 @@ class Geometry(StrictModel):
 
 
 class Memory(StrictModel):
+    admission_policy: Literal["anchor", "trusted_views"] = "anchor"
+    max_lineage_depth: int = Field(2, ge=1, le=8)
+    trusted_parent_min_cosine: float = Field(0.7, ge=-1, le=1)
+    confirm_patch_admission: bool = False
+    confirmation_min_iou: float = Field(0.1, ge=0, le=1)
+
     use_verified_anchor: bool = True
 
     anchor_only_admission: bool = False
@@ -159,6 +165,11 @@ class Reference(StrictModel):
         return self
 
 
+class Detections(StrictModel):
+    multiple: bool = False
+    nms_iou: float = Field(0.5, gt=0, le=1)
+
+
 class Config(StrictModel):
     mode: Literal["static", "dynamic"] = "dynamic"
     target_fps: float = Field(7.5, gt=0)
@@ -172,6 +183,7 @@ class Config(StrictModel):
     tracking: Tracking = Tracking()
     patch_verification: PatchVerification = PatchVerification()
     reference: Reference = Reference()
+    detections: Detections = Detections()
     verified_cfr_fps: float | None = Field(None, gt=0)
     warmup: bool = True
 

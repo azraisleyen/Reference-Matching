@@ -26,3 +26,24 @@ def choose(
         ),
         default=None,
     )
+
+
+def choose_all(verified_pairs, proposals, threshold, nms_iou):
+    """Best evidence per box, then stable class-agnostic NMS for one query."""
+    from ..proposals.boxes import iou
+
+    remaining = list(verified_pairs)
+    selected = []
+    while remaining:
+        best = choose(remaining, proposals, threshold)
+        if best is None:
+            break
+        selected.append(best)
+        box = proposals[best.pair.candidate_index].bbox_xyxy
+        remaining = [
+            v
+            for v in remaining
+            if v.pair.candidate_index != best.pair.candidate_index
+            and iou(box, proposals[v.pair.candidate_index].bbox_xyxy) < nms_iou
+        ]
+    return selected

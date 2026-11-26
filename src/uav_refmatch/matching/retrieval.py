@@ -13,7 +13,10 @@ class RetrievalResult:
 
 
 def retrieve(
-    embeddings: np.ndarray, references: Sequence[ReferenceEntry], config: Retrieval
+    embeddings: np.ndarray,
+    references: Sequence[ReferenceEntry],
+    config: Retrieval,
+    diversify_candidates: bool = False,
 ) -> RetrievalResult:
     if not len(embeddings):
         return RetrievalResult([], [])
@@ -44,6 +47,15 @@ def retrieve(
         )
     ]
     pairs.sort(key=lambda pair: (-pair.cosine, pair.candidate_index, pair.memory_id))
+    if diversify_candidates:
+        # Cover distinct boxes before allocating alternative memory views.
+        first = [
+            next(p for p in pairs if p.candidate_index == i)
+            for i in candidates
+            if any(p.candidate_index == i for p in pairs)
+        ]
+        ordered = first + [p for p in pairs if p not in first]
+        return RetrievalResult(ordered[: config.max_geometry_pairs], best)
     selected = pairs[: config.max_geometry_pairs]
     if config.reserve_anchor_pair and not any(p.memory_id == "R0" for p in selected):
         anchor = next((p for p in pairs if p.memory_id == "R0"), None)
