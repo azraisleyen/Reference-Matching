@@ -98,6 +98,7 @@ class Recorder:
                     "proposals",
                     "proposal_diagnostics",
                     "tracking",
+                    "object_support",
                     "anchor_geometry",
                     "memory_confirmation",
                 )

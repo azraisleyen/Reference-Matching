@@ -7,7 +7,8 @@ Her çalıştırmada **tek referans fotoğrafıyla** UAV videosunda eşleşen ne
 ```text
 Video / PTS → kare örnekleme → Florence-2 aday kutuları
 → DINOv3 temsilleri / cosine benzerliği → EfficientLoFTR
-→ RANSAC geometrik doğrulama → karar → referans belleği / kayıtlar
+→ RANSAC geometrik doğrulama → isteğe bağlı nesne/arka plan kontrolü
+→ karar → referans belleği / kayıtlar
 ```
 
 - **Static:** yalnız başlangıç referansı (`R0`) kullanılır.
@@ -105,8 +106,11 @@ Kaynak ve checkpoint dosyaları repoya dahil değildir. Kaynak commit'i ve model
 
 ### Gradio arayüzü
 
+VS Code'da proje kökünü açın. Kurulumdan sonra macOS veya Linux terminalinde
+sanal ortamın çalıştırıcısını doğrudan kullanabilirsiniz.
+
 ```bash
-uav-refmatch ui --config configs/default.yaml
+.venv/bin/uav-refmatch ui --config configs/default.yaml
 ```
 
 1. Terminalde gösterilen yerel adresi açın; varsayılan `http://127.0.0.1:7860`.
@@ -160,7 +164,7 @@ eşiğiyle birleştirilir. Eşik bir kimlik veya doğruluk olasılığı değild
 - Çoklu modda her işlenen karede arama ve doğrulama yapılır. `tracking.mode: propagate`
   verilse bile etkin mod `verify` olur; mevcut takip yeni nesnelerin aranmasını durdurmaz.
 - Her kabul edilen nesnenin konum/görünüş ilişkisi ve bekleyen bellek onayı ayrıdır.
-  `instance_id`, ardışık kabul edilen gözlemleri bağlar; kaybolduktan sonra kalıcı
+  `instance_id`, kabul edilen gözlemleri bağlar; kaybolduktan sonra kalıcı
   kimlik garantisi vermez. Bir nesnenin onayı başka nesnenin bekleyen kaydını tamamlamaz.
 - Uzun süreli görünüş bankası bu tek sorguya aittir ve paylaşılır. `memory.capacity`
   bankanın toplam sınırıdır; `memory.max_pending: 1` çoklu modda nesne başına uygulanır.
@@ -171,6 +175,36 @@ eşiğiyle birleştirilir. Eşik bir kimlik veya doğruluk olasılığı değild
 Geometri ve kimlik kabul koşulları her nesne için uygulanır. Çoklu sonuç desteği,
 görünür bütün nesnelerin mutlaka bulunacağı veya geniş/yanlış adayların her zaman
 eleneceği anlamına gelmez.
+
+## Kısa süreli bağlam
+
+Çoklu modda isteğe bağlı olarak son doğrulanmış kutu, DINOv3 görünüş vektörü,
+zaman ve nesne kimliği kısa süre saklanabilir. Bu bağlam hem `static` hem `dynamic`
+modda kullanılabilir; uzun süreli referans bankasından ayrıdır.
+
+- `tracking.context_retention_sec`: son bağımsız doğrulamadan itibaren saklama
+  süresi, saniye cinsinden. Günlük ayarlarda `0.5` saniyedir. `0.0` özelliği kapatır.
+- `tracking.context_byte_budget`: tüm bekleyen kimliklerin toplam sayısal veri
+  sınırı. Varsayılan `131072` byte (128 KiB); Python nesne/ayırıcı giderleri ve
+  etkin takipçi belleği bu sayıya dahil değildir. Sınır aşılırsa en eski kayıt silinir.
+- Nesne yeniden **mevcut görsel ve geometrik koşullarla kabul edildikten sonra**,
+  kutu örtüşmesi ve görünüş benzerliği uygunsa eski `instance_id` kullanılabilir.
+  Etkin nesnelerin ilişkileri önce korunur; eşleştirme bire birdir.
+- Kayıp sırasında takipçinin görüntü ve hareket durumu bırakılır. Saklanan kutu
+  aday, `FOUND` veya `TRACKED` olarak çizilmez; görünüş vektörü kimlik kapısını açmaz.
+  Başarısız gözlemler saklama süresini uzatmaz. Çalıştırma hatası bağlamı temizler.
+- Eksik gözlem, uzun süreli belleğin bekleyen ardışık onayını sıfırlar. Eski kimliğin
+  geri gelmesi bu onayı tamamlamaz; saklanan bağlam bankaya yeni referans eklemez.
+
+Bu özellik ilk tespiti veya reddedilen bir adayın kabulünü sağlamaz; amaç kısa
+kopmalar sonrası **kimlik sürekliliğidir**. Hareket takipçisi kapalıyken de çoklu
+modun kutu/görünüş ilişkisi kullanılabilir. Eski tek kutu modunda etkisi yoktur.
+Benzer nesneler veya hatalı geniş kutular kalıcı fiziksel kimlik garantisi taşımaz.
+
+`predictions.jsonl` içindeki `tracking.temporal_context`, saklama, süre dolması,
+bütçe nedeniyle silme ve yeniden ilişkilendirme nedenlerini kaydeder. `summary.json`
+olay sayılarını ve en yüksek sayısal veri miktarını içerir. Ek model ağırlığı veya
+ek doğrulama çağrısı gerektirmez.
 
 ## Doğrulama ve bellek ayarları
 
@@ -221,8 +255,8 @@ Bellek, referans sorgusuyla doğrulanmış nesnelerin farklı görünüşlerini 
 R0 dışındaki kayıtların üst sınırıdır. Bu sayı, nesne sayısı veya kare başına
 model çağrısı sayısı değildir. Günlük ayarlarda `admission_policy: anchor` korunur.
 
-Geliştirme ve kontrollü değerlendirme için iki ayrı seçenek vardır; varsayılan
-olarak kapalıdır ve genel doğruluk artışı kanıtlanmış özellikler değildir:
+Günlük ayarlarda patch ile bulunan görünüşler için ek doğrulama açıktır.
+Yalnız geçmiş görünüşü dayanak alan `trusted_views` seçeneği kapalıdır.
 
 - `admission_policy: trusted_views`: kabul edilmiş bir geçmiş görünüşün **aynı
   aday üzerindeki ince LoFTR kanıtını** kullanabilir. `trusted_parent_min_cosine`,
@@ -284,7 +318,7 @@ geçerlidir. Çoklu modun etkin `verify` davranışı yukarıda açıklanmışt�
   `verification_failure` alanları kontrol denemesini son başarılı doğrulamadan ayırır.
 - İsteğe bağlı `reference.bbox_xyxy: [x1, y1, x2, y2]`, referans fotoğrafındaki
   hedefi piksel koordinatlarıyla sınırlar. `null` görüntünün tamamını kullanır.
-  Bu ayar video koordinatlarını değiştirmez. Maske desteği henüz yoktur.
+  Bu ayar video koordinatlarını değiştirmez. İsteğe bağlı maske aynı referans kesimine uygulanır.
 
 `tracking_ms`, hareket kestirimiyle birlikte takip kutusunun DINOv3 görünüş kontrolünü de içerir.
 `tracking_array_bytes` yalnız bilinen NumPy durumunu ölçer; MIL iç tahsislerini kapsamaz.
@@ -334,6 +368,132 @@ tespiti üretmez.
 
 Ham video, referans fotoğrafı ve model ağırlıkları sonuç klasörüne kopyalanmaz. Kaynak yollarının yerel erişim kaydı `~/.cache/uav-refmatch/sources/` altında tutulur. Kaynak taşındığında yeni yolun hash'i doğrulanır.
 
+## İsteğe bağlı referans maskesi
+
+EdgeTAM, referanstaki nesneyi arka plandan ayırmak için **bir kez** çalıştırılabilir.
+Bu araç video takibi başlatmaz. Günlük ayarlarda kayıtlı maske yoksa video
+işlenirken EdgeTAM yüklenmez.
+
+```bash
+uav-refmatch prepare-mask --reference /tam/yol/reference.jpg \
+  --box 20 30 500 400 --device mps \
+  --output experiments/reference_masks/ornek
+```
+
+Kutu koordinatları örnektir; kendi fotoğrafınızdaki hedefin `x1 y1 x2 y2`
+koordinatlarını kullanın. İsteğe bağlı, tekrarlanabilir `--positive x y` ve
+`--negative x y` işaretleri maskeyi yönlendirir. CPU/CUDA için `--device` değiştirilebilir.
+İlk kullanım ağırlıkları indirir; sonrasında `--local-files-only` kullanılabilir.
+
+Araç üç `mask_N.png`, renkli `review_N.jpg` önizlemeleri ve model sürümü, kaynak
+SHA256, maskelerin SHA256 ve süre bilgisini içeren `manifest.json` üretir.
+Önizlemeyi kontrol ederek nesneyi doğru kapsayan maskeyi seçin; yüksek maske
+kalite skoru nesnenin doğru kimlikte olduğunu göstermez. Var olan çıktı klasörü
+üzerine yazılmaz. PNG maskesi, **orijinal referans fotoğrafıyla aynı boyutta**,
+tek kanallı ve 0/255 (veya 0/1) olmalıdır. `reference.bbox_xyxy` varsa aynı kesim
+maskeye de uygulanır; siyah bölge arka plan, beyaz bölge nesnedir.
+
+`configs/default.yaml` içindeki mevcut bölümlere seçilen yolu girin:
+
+```yaml
+reference:
+  mask_path: /tam/yol/mask_1.png
+  bbox_xyxy: null
+memory:
+  require_foreground_anchor: false
+```
+
+Yalnız maske yolu verildiğinde (`object_support.mode: "off"`) R0 eşleşmelerinin
+nesne üzerindeki desteği ayrıca ölçülür; **tespit kararı değişmez**. `verified_pairs[].geometry.diagnostics.reference_foreground`
+alanı ve özette `reference_foreground_audit` bu ölçümleri içerir. Ek model çağrısı
+yapılmaz; aynı eşleşmelerde ikinci bir geometri kontrolü çalışır. Bunlar doğruluk
+etiketi değil, tanılama bilgileridir.
+
+`memory.require_foreground_anchor: true` seçilirse yeni bellek kaydı ayrıca
+aynı adayın maskeli R0 **EfficientLoFTR** kanıtını ve mevcut bellek geometri
+eşiklerini karşılamalıdır. Kanıt eksikse veya bütçe nedeniyle R0 denenmediyse
+kayıt alınmaz (`REJECTED_FOREGROUND`). Kazanan başka bellek kaydı olsa bile aynı
+adayın R0 kanıtı kullanılabilir; başka adayın kanıtı kullanılamaz. Bu muhafazakâr
+koruma görünüş bankasının büyümesini sınırlayabilir ve varsayılan olarak kapalıdır.
+Eşleşmeler maske dışında kaldığı için geometrik doğrulamadan silinmez.
+
+Model: [EdgeTAM resmî projesi](https://github.com/facebookresearch/EdgeTAM),
+[kullanılan Transformers dönüşümü](https://huggingface.co/yonigozlan/EdgeTAM-hf).
+Sabit model sürümü kodda kayıtlıdır; mevcut Transformers/timm bağımlılıkları kullanılır.
+
+## İsteğe bağlı nesne ve arka plan kontrolü
+
+Geniş bir kutunun geometrisi doğrulansa bile eşleşmeler arka plana ait olabilir.
+`object_support`, mevcut kabul koşullarını geçen adayları ayrıca değerlendiren
+bir kontroldür. İlk referansın maskeli DINOv3 patch temsilini ve arka plan
+temsilini bir kez çıkarır. Seçilen video adaylarında EdgeTAM maskesi üretir;
+adayın maske içi temsilinin referans nesnesine mi, referans arka planına mı
+daha çok benzediğini karşılaştırır. İnce yapılar için patch'in maske tarafından
+kaplanan oranı kullanılır; yalnız patch merkezine bakılmaz.
+
+Günlük ayar `object_support.mode: auto` yalnızca gözden geçirilmiş maskeleri kullanır.
+Önce referans maskesini yukarıdaki araçla hazırlayıp görsel olarak kontrol edin.
+Maske, `reference.bbox_xyxy` kesiminden sonra da hem nesne hem arka plan içermelidir;
+tamamen beyaz/siyah maske bu karşılaştırmayı sağlayamaz.
+
+Onayladığınız ikili maskeyi proje kökündeki `reference_masks/<SHA256>.png` yoluna
+kaydedin. Dosya adında **orijinal referans fotoğrafının** SHA256 değerini kullanın.
+Bu değer maske hazırlama kaydında bulunur. `reviewed_masks_dir` yolu YAML dosyasına
+göre çözülür. Fotoğraf içeriği değişirse eski maske otomatik seçilmez.
+
+Elle kontrol için mevcut `configs/default.yaml` bölümlerini aşağıdaki gibi düzenleyebilirsiniz.
+
+```yaml
+reference:
+  mask_path: /tam/yol/denetlenmis_maske.png
+  bbox_xyxy: null
+object_support:
+  mode: audit
+  max_candidates: 2
+  max_extra_ms: 500.0
+memory:
+  require_object_support: false
+```
+
+- **`auto` (günlük ayar)** açıkça belirtilen `reference.mask_path` dosyasına öncelik verir.
+  Aksi halde fotoğrafın SHA256 değeriyle eşleşen bir maske arar. Maske bulunursa
+  `filter` ve bellek için nesne desteği zorunluluğu açılır. Bulunmazsa `"off"` ile
+  devam edilir. Etkin ayarlar her çalıştırmanın `resolved_config.yaml` dosyasına yazılır.
+- **`"off"`:** ek segmentasyon modeli yüklenmez, aday kontrolü yapılmaz.
+  YAML'da `off` değerini tırnak içinde yazın.
+- **`audit`:** ek kanıtları ve maliyeti kaydeder; tespit kabulünü değiştirmez.
+  Bellek koruması da kapalıysa bellek kabul koşulları değişmez.
+- **`filter`:** mevcut koşullara ek olarak nesne benzerliğinin arka plan
+  benzerliğinden büyük olmasını ister. Pozitif fark tek başına kimlik doğrulamaz;
+  önceki benzerlik, geometri ve kimlik kontrolleri korunur. Bu kural kalibre edilmiş
+  doğruluk olasılığı değildir ve yeni verilerde değerlendirilmelidir.
+- **`memory.require_object_support: true`:** belleğe alınacak aynı adayın başarılı
+  nesne desteğini de zorunlu tutar. `audit` veya `filter` gerektirir. Mevcut bellek
+  kalite, köken, geometri ve ardışık onay koşullarının yerine geçmez.
+
+`max_candidates`, **kare başına** ek kontrol sayısıdır; tek nesne sınırlaması değildir.
+Her bağımsız aday ayrı kontrol edilir. `max_extra_ms`, bu aşamada yeni bir aday
+işlemine başlamanın süre sınırıdır; devam eden aday işlemi sınırı aşabilir.
+Günlük `auto` modunda `keep_verified_on_budget` açılır. Yalnızca ek kontrol
+bütçesi tükendiği için incelenemeyen doğrulanmış kutular korunur, belleğe alınmaz.
+Arka plan olarak değerlendirilen aday elenir. Elle seçilen `filter` modunda
+`keep_verified_on_budget` varsayılan olarak kapalıdır ve incelenemeyen aday da
+elenir. Takip açıksa `tracking.mode: verify` kullanın.
+
+EdgeTAM en yüksek maske kalite skoruyla alternatif seçer; hedef benzerliğiyle
+en uygun görünen maskeyi seçerek kendi kanıtını güçlendirmez. DINOv3 patch
+özellikleri varsa önbellekten paylaşılır; yoksa ek çıkarım maliyeti kaydedilir.
+Her adaydan sonra EdgeTAM görüntü özellikleri bırakılır; zamansal maske belleği
+ve ek LoFTR/RANSAC çağrısı başlatılmaz. Model ağırlıkları çalışma boyunca yüklüdür.
+
+`predictions.jsonl` içindeki `object_support.candidates`, iki benzerliği,
+farklarını, maske kalite skorunu, bütçe/ret nedenini ve aşama sürelerini içerir.
+`object_support_ms` toplam ek süreyi; özet ise segmentasyon ve ek uzamsal model
+çağrılarını gösterir. Başlangıç/model ısınması manifestte ayrı kaydedilir.
+`suggested_bbox_xyxy` ve `mask_box_agreement` yalnız tanılama içindir: tespit
+kutuları otomatik daraltılmaz. Maske desteği, kutunun sıkılığını veya bütün görünür
+hedeflerin bulunmasını garanti etmez; önceki aşamalarda elenen adayları kurtarmaz.
+
 ## Proje yapısı
 
 ```text
@@ -344,6 +504,7 @@ src/uav_refmatch/
   proposals/               Florence-2 ve kutu hazırlama
   features/                DINOv3 temsilleri
   matching/                Retrieval, EfficientLoFTR ve yönelim
+  segmentation/            EdgeTAM, maske özellikleri ve bütçeli nesne desteği
   geometry/                RANSAC doğrulama
   decision/                Tespit kararı
   memory/                  Statik/dinamik referans belleği

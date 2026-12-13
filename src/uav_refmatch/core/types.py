@@ -99,6 +99,7 @@ class Prediction:
     memory_confirmation_attempted: bool = False
     anchor_geometry: GeometryEvidence | None = None
     tracking: dict = field(default_factory=dict)
+    object_support: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

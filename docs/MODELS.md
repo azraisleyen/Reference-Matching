@@ -19,3 +19,27 @@ Model erişim araçları token değerlerini yazdırmaz. `GatedRepoError` erişim
 ## Sabitlenen EfficientLoFTR commit'inin lisansı
 
 `07e9c1401e71e9c556b1fda9d86d060af36ba176` commit'indeki LICENSE dosyası **Project Registration License (PRL) v1.0, © 2026 ZJU3DV** olarak okunmuştur; bu kaynak için Apache/MIT varsayılmamalıdır. Metin, yalnız akademik araştırma/eğitim/değerlendirme/kişisel kullanım ile kurumların “Project Use” kapsamını ayırır. İkinci kapsam için kullanımdan önce proje kaydı koşulu tanımlar; yeniden dağıtımda lisansın korunmasını ister. Kapsam ve koşulların tamamı [sabit commit lisansında](https://github.com/zju3dv/EfficientLoFTR/blob/07e9c1401e71e9c556b1fda9d86d060af36ba176/LICENSE) incelenebilir. Bu geliştirmede kullanıcı adına kayıt formu gönderilmemiştir.
+
+
+## İsteğe bağlı EdgeTAM görüntü segmentasyonu
+
+27 Kasım 2026 tarihinde doğrulanan Transformers dönüşümü:
+[yonigozlan/EdgeTAM-hf](https://huggingface.co/yonigozlan/EdgeTAM-hf/tree/c266ce53b3fc00f0f495b583f6a116c4e57f53bb),
+commit `c266ce53b3fc00f0f495b583f6a116c4e57f53bb`. Model kartındaki lisans alanı
+`apache-2.0` olarak kayıtlıdır. Kaynak proje
+[facebookresearch/EdgeTAM](https://github.com/facebookresearch/EdgeTAM).
+
+`prepare-mask` ve isteğe bağlı `object_support` kontrolü yalnız Transformers
+`EdgeTamModel` görüntü modelini kullanır;
+video modeli/temporal bellek başlatılmaz. Dönüşümün backbone yapılandırması
+checkpoint içinden alınır; eksik görüntü ağırlıklarıyla çalışmaya devam edilmez.
+Mevcut `transformers==4.57.6` ve `timm==1.0.22` yeterlidir. Ağırlıklar ilk kullanımda
+Hugging Face önbelleğine indirilir. Kaynak/sürüm, maske hazırlığı manifestine yazılır.
+Kalite skoru kimlik doğrulaması değildir; maskeler kullanım öncesi gözden geçirilmelidir.
+
+`object_support.mode` değeri `audit` veya `filter` olduğunda model çalışma başında
+yüklenir; yalnız seçilen aday crop'ları kodlanır. DINOv3 patch özellikleri mevcut
+önbellekten paylaşılabilir. Aday başına maske özellikleri işlem sonunda bırakılır;
+model ağırlıkları çalışma boyunca kalır. Referans ve aday maskelerinin kullanımı
+ile bütçelerin anlamı README'de açıklanmıştır. Bu kullanım EdgeTAM'in video
+segmentasyonu veya temporal bellek modeli değildir.

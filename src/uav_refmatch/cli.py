@@ -35,12 +35,34 @@ def main(argv=None):
     ui.add_argument("--output-root", default="runs")
     ui.add_argument("--config")
     ui.add_argument("--port", type=int, default=7860)
+    masks = commands.add_parser("prepare-mask", help="Prepare EdgeTAM reference masks for review")
+    masks.add_argument("--reference", required=True)
+    masks.add_argument("--output", required=True)
+    masks.add_argument("--box", nargs=4, type=float)
+    masks.add_argument("--positive", nargs=2, type=float, action="append")
+    masks.add_argument("--negative", nargs=2, type=float, action="append")
+    masks.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
+    masks.add_argument("--local-files-only", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
             from .doctor import doctor
 
             print(json.dumps(doctor(), indent=2))
+        elif args.command == "prepare-mask":
+            from .segmentation.prepare import prepare_masks
+
+            print(
+                prepare_masks(
+                    args.reference,
+                    args.output,
+                    args.box,
+                    args.positive,
+                    args.negative,
+                    args.device,
+                    args.local_files_only,
+                )
+            )
         elif args.command == "run":
             from .service import run_experiment
 

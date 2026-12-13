@@ -3,6 +3,7 @@
 import numpy as np
 from types import SimpleNamespace
 from .controller import TrackController
+from .context import TemporalContextStore
 from ..proposals.boxes import iou
 from ..decision.identity import identity_gate
 
@@ -15,8 +16,11 @@ class InstanceTracks:
         self.estimates = {}
         self.assignments = {}
         self.next_id = 1
+        self.last_verified = {}
+        self.context = TemporalContextStore(config)
 
     def predict(self, image, timestamp):
+        self.context.begin(timestamp)
         self.estimates = {}
         if self.config.enabled:
             self.estimates = {i: t.predict(image, timestamp) for i, t in self.tracks.items()}
@@ -49,12 +53,23 @@ class InstanceTracks:
         return identity_gate(pair, proposal, embedding, anchor, context, estimate, reference)
 
     def confirm(self, detections, image, embeddings, timestamp):
+        self.context.begin(timestamp)
+        restored = self.context.match(
+            [d for d in detections if self.assignments.get(d.candidate_index) not in self.tracks],
+            embeddings,
+        )
         active = set()
         for d in detections:
             ident = self.assignments.get(d.candidate_index)
             if ident is None:
-                ident = self.next_id
-                self.next_id += 1
+                evidence = restored.get(d.candidate_index)
+                if evidence is not None:
+                    ident = evidence["instance_id"]
+                    self.context.restore(evidence)
+                else:
+                    ident = self.next_id
+                    self.next_id += 1
+            if ident not in self.tracks:
                 self.tracks[ident] = (
                     TrackController(self.config)
                     if self.config.enabled
@@ -66,18 +81,26 @@ class InstanceTracks:
             else:
                 t.embedding = embeddings[d.candidate_index].copy()
             self.boxes[ident] = d.bbox_xyxy
+            self.last_verified[ident] = timestamp
             d.instance_id = ident
             active.add(ident)
         for ident in list(self.tracks):
             if ident not in active:
+                self.context.remember(
+                    ident,
+                    self.boxes[ident],
+                    self.tracks[ident].embedding,
+                    self.last_verified[ident],
+                )
                 if self.config.enabled:
                     self.tracks[ident].reject()
                 del self.tracks[ident]
                 del self.boxes[ident]
+                del self.last_verified[ident]
         return active
 
     def array_bytes(self):
         return sum(
             t.array_bytes() if self.config.enabled else t.embedding.nbytes
             for t in self.tracks.values()
-        )
+        ) + sum(e.array_bytes for e in self.context.entries.values())

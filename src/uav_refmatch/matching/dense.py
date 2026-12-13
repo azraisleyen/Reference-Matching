@@ -6,6 +6,7 @@ from hashlib import sha256
 import math
 import torch
 from ..core.types import LocalMatches
+from ..segmentation.masks import audit_geometry
 from ..geometry.verifier import AffineRansacVerifier
 
 
@@ -32,6 +33,7 @@ class DenseVerificationBackend:
             raise ValueError("Patch verification requires a spatial feature encoder")
         self.encoder, self.config, self.geometry = encoder, config, geometry
         self.cache = OrderedDict()
+        self.extraction_count = 0
 
     def features(self, image):
         key = (image.shape, image.dtype.str, sha256(image.tobytes()).digest())
@@ -39,12 +41,13 @@ class DenseVerificationBackend:
             self.cache.move_to_end(key)
             return self.cache[key]
         result = self.encoder.encode_spatial(image, self.config.image_size)
+        self.extraction_count += 1
         self.cache[key] = result
         while len(self.cache) > self.config.cache_entries:
             self.cache.popitem(last=False)
         return result
 
-    def verify(self, reference, candidate):
+    def verify(self, reference, candidate, reference_mask=None):
         matches = mutual_matches(self.features(reference), self.features(candidate))
         tolerance = self.config.reprojection_fraction * math.hypot(*candidate.shape[:2])
         config = self.geometry.model_copy(
@@ -54,7 +57,9 @@ class DenseVerificationBackend:
                 "max_median_reprojection_error_px": tolerance,
             }
         )
-        evidence = AffineRansacVerifier(config).verify(matches, reference.shape, candidate.shape)
+        evidence = audit_geometry(
+            matches, reference.shape, candidate.shape, AffineRansacVerifier(config), reference_mask
+        )
         return replace(
             evidence,
             diagnostics={

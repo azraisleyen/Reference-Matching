@@ -13,6 +13,7 @@ STAGES = (
     "dense_matching_ms",
     "ransac_ms",
     "decision_ms",
+    "object_support_ms",
     "memory_verification_ms",
     "memory_ms",
     "total_frame_ms",

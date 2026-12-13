@@ -54,11 +54,13 @@ geometry:
   max_scale: 20.0
   max_median_reprojection_error_px: 3.0
 memory:
-  # Deneysel yollar kapalı; günlük kabul politikası korunur.
+  require_object_support: false
+  require_foreground_anchor: false
+  # R0 kanıtını koru. Patch tespiti için ayrıca ardışık ince eşleşme iste.
   admission_policy: anchor
   max_lineage_depth: 2
   trusted_parent_min_cosine: 0.7
-  confirm_patch_admission: false
+  confirm_patch_admission: true
   confirmation_min_iou: 0.1
   use_verified_anchor: true
   anchor_only_admission: true
@@ -80,6 +82,10 @@ warmup: true
 
 # Takip ve güvenilir bellekle yeniden edinim; yeni veride ayrıca doğrulanmalıdır.
 tracking:
+  # Çoklu modda yalnız doğrulanmış gözlemleri kısa kopmalardan sonra ilişkilendirir.
+  # 0 kapatır; saklanan bağlam tespit/geometri koşullarını değiştirmez.
+  context_retention_sec: 0.5
+  context_byte_budget: 131072
   mode: verify
   identity_policy: verified_bank
   verified_bank_min_cosine: 0.7
@@ -99,6 +105,7 @@ tracking:
   association_min_iou: 0.1
   acquisition_anchor_min_cosine: 0.5
 reference:
+  mask_path: null
   bbox_xyxy: null
 
 # Yerel uzamsal doğrulama; aynı toplam geometri bütçesi kullanılır.
@@ -113,3 +120,10 @@ patch_verification:
 detections:
   multiple: true
   nms_iou: 0.5
+
+# Yalnız eşleşen, gözden geçirilmiş maske varsa ek kontrol ve bellek koruması açılır.
+object_support:
+  mode: auto
+  reviewed_masks_dir: ../reference_masks
+  max_candidates: 2
+  max_extra_ms: 500.0

@@ -7,6 +7,7 @@ from .tracking.controller import TrackController
 from .core.interfaces import ProposalGenerator, FeatureEncoder, LocalMatcher, GeometricVerifier
 from .outputs.recorder import Recorder
 from time import perf_counter
+from pathlib import Path
 import numpy as np
 from .core.errors import safe_error
 from .core.types import FrameRecord, Prediction, ReferenceEntry, VerifiedPair
@@ -24,6 +25,9 @@ from .memory.dynamic import DynamicReferenceMemory
 from .memory.policies import select_anchor_geometry
 from .memory.static import StaticReferenceMemory
 from .evaluation.profiler import Profiler
+from .segmentation.masks import load_reference_mask, audit_geometry
+from .segmentation.gate import ObjectSupportGate, apply_support_filter
+from .outputs.recorder import file_hash
 
 
 class Pipeline:
@@ -35,6 +39,7 @@ class Pipeline:
         matcher: LocalMatcher,
         verifier: GeometricVerifier,
         device: str = "cpu",
+        object_segmenter=None,
     ) -> None:
         self.config = config
         self.proposals = proposals
@@ -42,6 +47,14 @@ class Pipeline:
         self.matcher = matcher
         self.verifier = verifier
         self.device = device
+        self.reference_mask = None
+        self.object_segmenter = object_segmenter
+
+    def verify_reference(self, matches, reference, candidate_shape):
+        mask = self.reference_mask if reference.memory_id == "R0" else None
+        return audit_geometry(
+            matches, reference.crop_image.shape, candidate_shape, self.verifier, mask
+        )
 
     def reference_view(self, image: np.ndarray) -> np.ndarray:
         box = self.config.reference.bbox_xyxy
@@ -71,6 +84,21 @@ class Pipeline:
         recorder.manifest.setdefault(
             "proposal_reference_prepare_ms", (perf_counter() - prepare_timer) * 1000
         )
+        self.reference_mask = None
+        if self.config.reference.mask_path:
+            path = str(Path(self.config.reference.mask_path).expanduser().resolve())
+            self.reference_mask = load_reference_mask(
+                path, reference_image.shape, self.config.reference.bbox_xyxy
+            )
+            recorder.manifest["reference_mask"] = dict(
+                path=path,
+                sha256=file_hash(path),
+                foreground_fraction=float(self.reference_mask.mean()),
+                bytes=self.reference_mask.nbytes,
+                geometry_policy="audit_only",
+                object_support_mode=self.config.object_support.mode,
+                memory_guard=self.config.memory.require_foreground_anchor,
+            )
         reference_image = self.reference_view(reference_image)
         anchor_timer = perf_counter()
         anchor = ReferenceEntry(
@@ -101,6 +129,32 @@ class Pipeline:
             if self.config.patch_verification.enabled
             else None
         )
+        object_gate = None
+        if self.config.object_support.mode in ("audit", "filter"):
+            from .segmentation.edgetam import EdgeTamSegmenter
+
+            timer = perf_counter()
+            segmenter = self.object_segmenter or EdgeTamSegmenter(self.device)
+            feature_provider = dense or DenseVerificationBackend(
+                self.encoder, self.config.patch_verification, self.config.geometry
+            )
+            object_gate = ObjectSupportGate(
+                self.config.object_support, feature_provider, segmenter, self.device
+            )
+            try:
+                object_gate.prepare(reference_image, self.reference_mask, self.config.warmup)
+                Profiler(self.device).sync()
+            except Exception:
+                object_gate.close()
+                raise
+            recorder.manifest["object_support"] = dict(
+                model=getattr(segmenter, "provenance", {}),
+                prepare_ms=(perf_counter() - timer) * 1000,
+                selection="highest_mask_quality",
+                decision="foreground_cosine > background_cosine",
+                localization="diagnostic_only",
+                config=self.config.object_support.model_dump(),
+            )
         counts = {"FOUND": 0, "TRACKED": 0, "NOT_FOUND": 0, "ERROR": 0}
         track = (
             TrackController(self.config.tracking)
@@ -305,11 +359,10 @@ class Pipeline:
                                         ref.crop_image, crops[pair.candidate_index]
                                     )
                                 with profiler.measure("ransac_ms"):
-                                    evidence = self.verifier.verify(
-                                        matches,
-                                        ref.crop_image.shape,
-                                        crops[pair.candidate_index].shape,
+                                    evidence = self.verify_reference(
+                                        matches, ref, crops[pair.candidate_index].shape
                                     )
+
                                 verified.append(VerifiedPair(pair, evidence))
                             if dense is not None and needs_more():
                                 # R0 evidence helps acquisition; bank views remain available.
@@ -337,6 +390,12 @@ class Pipeline:
                                         evidence = dense.verify(
                                             lookup[pair.memory_id].crop_image,
                                             crops[pair.candidate_index],
+                                            **(
+                                                {"reference_mask": self.reference_mask}
+                                                if pair.memory_id == "R0"
+                                                and self.reference_mask is not None
+                                                else {}
+                                            ),
                                         )
                                     verified.append(
                                         VerifiedPair(pair, evidence, method="dino_patch")
@@ -373,8 +432,8 @@ class Pipeline:
                                             degrees,
                                         )
                                     with profiler.measure("ransac_ms"):
-                                        evidence = self.verifier.verify(
-                                            matches, ref.crop_image.shape, original.shape
+                                        evidence = self.verify_reference(
+                                            matches, ref, original.shape
                                         )
                                     verified.append(VerifiedPair(pair, evidence, degrees))
                                     if not needs_more():
@@ -448,6 +507,19 @@ class Pipeline:
                                         )
                                     )
                                 prediction.tracking["identity_checks"] = identity_evidence
+                        if object_gate and eligible:
+                            with profiler.measure("object_support_ms"):
+                                provisional = choose_all(
+                                    eligible,
+                                    proposals,
+                                    self.config.retrieval.detect_min_cosine,
+                                    self.config.detections.nms_iou,
+                                )
+                                prediction.object_support = object_gate.check(
+                                    provisional, crops, proposals, prepared, cancel
+                                )
+                                eligible = apply_support_filter(eligible, prediction.object_support)
+                        with profiler.measure("decision_ms"):
                             winners = (
                                 choose_all(
                                     eligible,
@@ -487,6 +559,12 @@ class Pipeline:
                                 and any(v.geometry.accepted for v in verified)
                             ):
                                 prediction.decision_reason = "identity_unconfirmed"
+                            if (
+                                not winner
+                                and prediction.object_support.get("mode") == "filter"
+                                and prediction.object_support.get("candidates")
+                            ):
+                                prediction.decision_reason = "object_support_unconfirmed"
                             if winner:
                                 pair = winner.pair
                                 index = pair.candidate_index
@@ -539,6 +617,7 @@ class Pipeline:
                             if self.config.tracking.enabled
                             else "disabled",
                             active_instance_ids=sorted(active_ids),
+                            temporal_context=instances.context.diagnostics(),
                             verification_trigger="multi_instance_search",
                         )
                         if self.config.mode == "dynamic":
@@ -652,6 +731,12 @@ class Pipeline:
                     memory_updates = []
                     if instances:
                         instances.confirm([], frame.image, None, frame.timestamp_sec)
+                        instances.context.clear("runtime_error")
+                        prediction.tracking.update(
+                            state="SEARCHING" if self.config.tracking.enabled else "disabled",
+                            active_instance_ids=[],
+                            temporal_context=instances.context.diagnostics(),
+                        )
                     prediction.decision_reason = safe_error(exc)
                     recorder.log(
                         "frame_error", frame_index=frame.frame_index, error=safe_error(exc)
@@ -707,5 +792,8 @@ class Pipeline:
                     raise RuntimeError(prediction.decision_reason)
             return "completed"
         finally:
+            if object_gate:
+                object_gate.close()
+            self.reference_mask = None
             memory.reset()
             recorder.events(memory.drain_events())

@@ -91,6 +91,8 @@ class Geometry(StrictModel):
 
 
 class Memory(StrictModel):
+    require_object_support: bool = False
+    require_foreground_anchor: bool = False
     admission_policy: Literal["anchor", "trusted_views"] = "anchor"
     max_lineage_depth: int = Field(2, ge=1, le=8)
     trusted_parent_min_cosine: float = Field(0.7, ge=-1, le=1)
@@ -123,7 +125,19 @@ class PatchVerification(StrictModel):
     cache_entries: int = Field(16, ge=2, le=64)
 
 
+class ObjectSupport(StrictModel):
+    mode: Literal["off", "auto", "audit", "filter"] = "off"
+    reviewed_masks_dir: str | None = None
+    keep_verified_on_budget: bool = False
+    max_candidates: int = Field(2, ge=1, le=30)
+    # Soft per-frame start budget; an in-flight candidate can exceed it.
+    max_extra_ms: float = Field(500.0, gt=0)
+
+
 class Tracking(StrictModel):
+    # Dormant metadata only; does not extend TRACKED output or weaken verification.
+    context_retention_sec: float = Field(0.0, ge=0)
+    context_byte_budget: int = Field(131072, ge=1)
     mode: Literal["propagate", "verify"] = "propagate"
     identity_policy: Literal["anchor", "verified_bank"] = "anchor"
     verified_bank_min_cosine: float = Field(0.7, ge=-1, le=1)
@@ -153,6 +167,8 @@ class Tracking(StrictModel):
 
 
 class Reference(StrictModel):
+    # Full original image coordinates; used by geometry audit and optional object support.
+    mask_path: str | None = None
     # Optional pixel box in the supplied reference image, before any resizing.
     bbox_xyxy: tuple[int, int, int, int] | None = None
 
@@ -182,6 +198,7 @@ class Config(StrictModel):
     memory: Memory = Memory()
     tracking: Tracking = Tracking()
     patch_verification: PatchVerification = PatchVerification()
+    object_support: ObjectSupport = ObjectSupport()
     reference: Reference = Reference()
     detections: Detections = Detections()
     verified_cfr_fps: float | None = Field(None, gt=0)
@@ -189,6 +206,24 @@ class Config(StrictModel):
 
     @model_validator(mode="after")
     def thresholds(self):
+        if self.object_support.mode in ("audit", "filter") and not self.reference.mask_path:
+            raise ValueError("Object support requires reference.mask_path")
+        if self.object_support.mode == "auto" and not (
+            self.object_support.reviewed_masks_dir or self.reference.mask_path
+        ):
+            raise ValueError(
+                "Auto object support requires reviewed_masks_dir or reference.mask_path"
+            )
+        if self.memory.require_object_support and self.object_support.mode == "off":
+            raise ValueError("Object support memory guard requires audit or filter mode")
+        if (
+            self.object_support.mode in ("auto", "filter")
+            and self.tracking.enabled
+            and self.tracking.mode == "propagate"
+        ):
+            raise ValueError("Object support filter requires verified tracking (mode: verify)")
+        if self.memory.require_foreground_anchor and not self.reference.mask_path:
+            raise ValueError("Foreground memory guard requires reference.mask_path")
         if self.geometry.reserved_rotation_calls >= self.retrieval.max_geometry_pairs:
             raise ValueError("Reserved rotations must leave at least one normal geometry call")
         if (
@@ -206,6 +241,25 @@ class Config(StrictModel):
             raise ValueError("Florence fp16 requires an explicitly available GPU")
         return self
 
+    def for_reference(self, sha256: str) -> "Config":
+        """Resolve local, reviewed masks once per run without changing the UI defaults."""
+        support = self.object_support
+        if support.mode != "auto":
+            return self
+        if self.reference.mask_path:
+            mask = Path(self.reference.mask_path).expanduser().resolve()
+        else:
+            mask = Path(support.reviewed_masks_dir) / f"{sha256}.png"
+            if not mask.is_file():
+                mask = None
+        data = self.model_dump()
+        data["object_support"]["mode"] = "off" if mask is None else "filter"
+        if mask is not None:
+            data["reference"]["mask_path"] = str(mask)
+            data["object_support"]["keep_verified_on_budget"] = True
+            data["memory"]["require_object_support"] = True
+        return Config.model_validate(data)
+
 
 def load_config(path: str | Path | None = None, **overrides) -> Config:
     selected = Path(path) if path is not None else Path("configs/default.yaml")
@@ -218,4 +272,10 @@ def load_config(path: str | Path | None = None, **overrides) -> Config:
     for key, value in overrides.items():
         if value is not None:
             data[key] = value
-    return Config.model_validate(data)
+    config = Config.model_validate(data)
+    directory = config.object_support.reviewed_masks_dir
+    if directory:
+        resolved = (selected.resolve().parent / Path(directory).expanduser()).resolve()
+        support = config.object_support.model_copy(update={"reviewed_masks_dir": str(resolved)})
+        config = config.model_copy(update={"object_support": support})
+    return config

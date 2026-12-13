@@ -91,8 +91,16 @@ def run_experiment(
         raise FileNotFoundError("Video ve referans dosyaları bulunamadı")
     try:
         with FileLock(str(lock_path()), timeout=0):
+            reference_hash = file_hash(reference)
+            config = config.for_reference(reference_hash)
             recorder = Recorder(output_root, config, name)
-            progress(dict(run_directory=str(recorder.path), phase="initializing"))
+            progress(
+                dict(
+                    run_directory=str(recorder.path),
+                    phase="initializing",
+                    object_support_mode=config.object_support.mode,
+                )
+            )
             reader = None
             status, error = "failed", None
             try:
@@ -104,7 +112,7 @@ def run_experiment(
                     environment=doctor(),
                     video_metadata=metadata,
                     source_video=dict(name=video.name, sha256=file_hash(video)),
-                    reference_image=dict(name=reference.name, sha256=file_hash(reference)),
+                    reference_image=dict(name=reference.name, sha256=reference_hash),
                     source_below_target_fps=bool(
                         metadata["average_fps"] and metadata["average_fps"] < config.target_fps
                     ),

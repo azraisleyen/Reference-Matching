@@ -26,6 +26,34 @@ def select_anchor_geometry(verified, candidate_index, config):
     )
 
 
+def foreground_anchor_evidence(prediction, config):
+    """Use existing fine R0 evidence for this box, independent of the winner."""
+    choices = []
+    for item in getattr(prediction, "verified_pairs", ()):
+        pair = item["pair"]
+        if (
+            pair["memory_id"] != "R0"
+            or pair["candidate_index"] != getattr(prediction, "matched_candidate_index", None)
+            or item.get("method", "efficientloftr") != "efficientloftr"
+        ):
+            continue
+        audit = item["geometry"].get("diagnostics", {}).get("reference_foreground")
+        if audit:
+            choices.append(audit["geometry"])
+    if not choices:
+        return None
+
+    def sufficient(g):
+        return (
+            g["accepted"]
+            and g["num_inliers"] >= config.memory_min_inliers
+            and g["inlier_ratio"] >= config.memory_min_inlier_ratio
+        )
+
+    best = max(choices, key=lambda g: (sufficient(g), g["num_inliers"], g["inlier_ratio"]))
+    return {**best, "memory_support_sufficient": bool(sufficient(best))}
+
+
 class MemoryAdmissionPolicy:
     def __init__(self, config):
         self.config = config
@@ -39,6 +67,29 @@ class MemoryAdmissionPolicy:
         if prediction.status != "FOUND" or entry is None:
             evidence["failed_gate"] = "not_found_or_missing_entry"
             return "REJECTED_LOW_CONFIDENCE", evidence
+        object_check = next(
+            (
+                item
+                for item in getattr(prediction, "object_support", {}).get("candidates", [])
+                if item["candidate_index"] == getattr(prediction, "matched_candidate_index", None)
+            ),
+            None,
+        )
+        if object_check:
+            evidence["object_support"] = object_check
+        if c.require_object_support and not (
+            object_check and object_check["status"] == "supported"
+        ):
+            evidence["failed_gate"] = "object_support_required"
+            return "REJECTED_OBJECT_SUPPORT", evidence
+        foreground = foreground_anchor_evidence(prediction, c)
+        if foreground is not None:
+            evidence["reference_foreground"] = foreground
+        if c.require_foreground_anchor and not (
+            foreground and foreground["memory_support_sufficient"]
+        ):
+            evidence["failed_gate"] = "foreground_anchor_required"
+            return "REJECTED_FOREGROUND", evidence
         bridge = self.trusted_parent(prediction, references)
         if prediction.dino_cosine < c.memory_min_cosine or (
             bridge is None and (anchor_cosine is None or anchor_cosine < c.anchor_min_cosine)

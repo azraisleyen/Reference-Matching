@@ -251,3 +251,92 @@ def test_empty_frame_clears_pending_and_does_not_emit_stale_boxes(tmp_path):
     assert not any(e["event_type"] == "ACCEPTED" for e in events)
     table = list(csv.DictReader((rec.path / "detections.csv").open()))
     assert len(table) == 5 and table[2]["detection_count"] == "0" and table[2]["x_min"] == ""
+
+
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+@pytest.mark.parametrize("tracking", [False, True])
+def test_context_does_not_change_decisions_calls_or_pending_memory(tmp_path, mode, tracking):
+    class BriefFailure(Verifier):
+        def __init__(self):
+            self.calls = 0
+
+        def verify(self, *args):
+            self.calls += 1
+            self.accepted = self.calls not in (3, 4)
+            return super().verify(*args)
+
+    runs = []
+    for retention in (0, 1):
+        c = Config(
+            warmup=False,
+            mode=mode,
+            detections={"multiple": True},
+            proposals={"crop_padding": 0},
+            tracking={"context_retention_sec": retention, "enabled": tracking, "backend": "flow"},
+        )
+        rec = Recorder(tmp_path, c)
+        im = scene()
+        matcher = Matcher()
+        Pipeline(c, Proposals(), Encoder(), matcher, BriefFailure()).run(
+            [FrameRecord(i, i, i / 10, 200, 100, im) for i in range(3)], im, "query", rec
+        )
+        rec.finish("completed")
+        ps = list(map(json.loads, (rec.path / "predictions.jsonl").read_text().splitlines()))
+        assert [len(p["detections"]) for p in ps] == [2, 0, 2]
+        assert matcher.calls == 6
+        if retention:
+            assert {d["instance_id"] for d in ps[0]["detections"]} == {
+                d["instance_id"] for d in ps[2]["detections"]
+            }
+            summary = json.loads((rec.path / "summary.json").read_text())
+            assert summary["temporal_context"]["events"]["reassociated"] == 2
+        ev = list(map(json.loads, (rec.path / "memory_events.jsonl").read_text().splitlines()))
+        assert not any(e["event_type"] == "ACCEPTED" for e in ev)
+        runs.append(
+            [
+                (
+                    p["status"],
+                    [(d["bbox_xyxy"], d["geometry"], d["dino_cosine"]) for d in p["detections"]],
+                )
+                for p in ps
+            ]
+        )
+    assert runs[0] == runs[1]
+
+
+def test_frame_error_clears_dormant_context_and_reports_reset(tmp_path):
+    class FailingProposals(Proposals):
+        def propose(self, image):
+            if self.calls == 2:
+                raise RuntimeError("expected test error")
+            return super().propose(image)
+
+    class MissAfterFirst(Verifier):
+        def __init__(self):
+            self.calls = 0
+
+        def verify(self, *args):
+            self.calls += 1
+            self.accepted = self.calls <= 2
+            return super().verify(*args)
+
+    c = Config(
+        warmup=False,
+        detections={"multiple": True},
+        tracking={"context_retention_sec": 1},
+        proposals={"crop_padding": 0},
+    )
+    rec = Recorder(tmp_path, c)
+    im = scene()
+    with pytest.raises(RuntimeError, match="expected test error"):
+        Pipeline(c, FailingProposals(), Encoder(), Matcher(), MissAfterFirst()).run(
+            [FrameRecord(i, i, i / 10, 200, 100, im) for i in range(3)], im, "query", rec
+        )
+    rec.finish("failed")
+    rows = list(map(json.loads, (rec.path / "predictions.jsonl").read_text().splitlines()))
+    assert rows[1]["tracking"]["temporal_context"]["retained_count"] == 2
+    assert rows[2]["status"] == "ERROR"
+    context = rows[2]["tracking"]["temporal_context"]
+    assert context["retained_count"] == 0
+    assert len(context["events"]) == 2
+    assert all(e["event"] == "runtime_error" for e in context["events"])

@@ -101,9 +101,12 @@ def build_app(output_root="runs", config=None):
         initial_summary = json.loads((root / initial_runs[0] / "summary.json").read_text())
 
     with gr.Blocks(title="UAV Reference Matching", delete_cache=(3600, 86400)) as app:
-        gr.Markdown(
-            "# UAV Reference Matching\nFlorence-2 → DINOv3 → EfficientLoFTR → RANSAC · Akademik baseline"
-        )
+        gr.Markdown("# UAV Reference Matching\nFlorence-2 → DINOv3 → Geometrik doğrulama")
+        if base_config.object_support.mode == "auto":
+            gr.Markdown(
+                "EdgeTAM nesne ve arka plan kontrolü yalnızca seçilen referansın "
+                "gözden geçirilmiş maskesi varsa çalışır."
+            )
         gr.Markdown(
             "Her çalıştırmada **tek referans fotoğrafı** kullanılır. "
             + (

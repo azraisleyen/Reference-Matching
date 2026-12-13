@@ -13,12 +13,17 @@ def report(run):
     counts = Counter()
     object_counts = []
     tracking_states = Counter()
+    context_events = Counter()
+    context_peak_bytes = context_peak_count = 0
     verification_triggers = Counter()
     reasons = Counter()
     candidate_counts = []
     geometry_pairs = 0
     memory_verification_calls = 0
     winning_references = Counter()
+    object_checks = Counter()
+    segmentation_calls = spatial_support_calls = 0
+    foreground_audit = Counter()
     geometry_reasons = Counter()
     verification_methods = Counter()
     max_references = 0
@@ -28,12 +33,20 @@ def report(run):
     for line in (run / "predictions.jsonl").open():
         p = json.loads(line)
         counts[p["status"]] += 1
+        support = p.get("object_support", {})
+        object_checks.update(c["status"] for c in support.get("candidates", []))
+        segmentation_calls += support.get("segmentation_calls", 0)
+        spatial_support_calls += support.get("spatial_model_calls", 0)
         memory_verification_calls += memory_call_count(p)
         objects = detections_of(p)
         object_counts.append(len(objects))
         if p["status"] == "FOUND":
             winning_references.update(d.get("matched_memory_id") for d in objects)
         tracking_states.update([p.get("tracking", {}).get("state", "disabled")])
+        context = p.get("tracking", {}).get("temporal_context", {})
+        context_events.update(e["event"] for e in context.get("events", []))
+        context_peak_bytes = max(context_peak_bytes, context.get("payload_bytes", 0))
+        context_peak_count = max(context_peak_count, context.get("retained_count", 0))
         trigger = p.get("tracking", {}).get("verification_trigger")
         if trigger:
             verification_triggers.update([trigger])
@@ -44,6 +57,14 @@ def report(run):
             v.get("method", "efficientloftr") for v in p.get("verified_pairs", [])
         )
         geometry_reasons.update(v["geometry"]["reason"] for v in p.get("verified_pairs", []))
+        for pair in p.get("verified_pairs", []):
+            audit = pair["geometry"].get("diagnostics", {}).get("reference_foreground")
+            if audit:
+                foreground_audit["audited_pairs"] += 1
+                foreground_audit["foreground_passed"] += bool(audit["geometry"]["accepted"])
+                foreground_audit["baseline_passed_foreground_failed"] += bool(
+                    pair["geometry"]["accepted"] and not audit["geometry"]["accepted"]
+                )
         max_references = max(max_references, p.get("active_reference_count", 0))
         if p["status"] == "FOUND" and p["dino_cosine"] is not None:
             max_found_cosine = max(
@@ -81,6 +102,12 @@ def report(run):
         detection_count_distribution=dict(Counter(object_counts)),
         geometry_attempt_reasons=dict(geometry_reasons),
         verification_methods=dict(verification_methods),
+        reference_foreground_audit=dict(foreground_audit),
+        object_support=dict(
+            statuses=dict(object_checks),
+            segmentation_calls=segmentation_calls,
+            spatial_model_calls=spatial_support_calls,
+        ),
         memory_diagnostics=dict(
             accepted=events["ACCEPTED"],
             temporal_verification_calls=memory_verification_calls,
@@ -102,6 +129,11 @@ def report(run):
         ),
         counts=dict(counts),
         tracking_states=dict(tracking_states),
+        temporal_context=dict(
+            events=dict(context_events),
+            peak_payload_bytes=context_peak_bytes,
+            peak_retained_count=context_peak_count,
+        ),
         verification_triggers=dict(verification_triggers),
         memory_events=dict(events),
         mean_cosine=score_sum / score_count if score_count else None,
